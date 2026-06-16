@@ -18,6 +18,13 @@ import { DATASET_CREATOR, DATASET_FREQUENCY, DATASET_LICENSE, DATASET_ORIGIN } f
 export const ANALYSIS = { escapeKeyAlgorithm: 'legacy' as const }
 
 /**
+ * data-fair indexing can run for tens of minutes on large files; the default `waitForJournal`
+ * timeout (5 min) is far too short and the run would abort mid-indexing. Wait up to 45 min for
+ * finalisation instead.
+ */
+const FINALIZE_TIMEOUT = 45 * 60 * 1000
+
+/**
  * Strip the `extract` function: under the legacy escaping algorithm the column `key` is already the
  * exact data-fair key (= the CSV header), so the curated metadata merges onto the analysed file
  * schema by an exact key match. `x-originalName` mirrors the header, as data-fair stores it.
@@ -28,20 +35,28 @@ export const buildDataFairSchema = (fields: Field[]) => fields.map(({ extract, .
 }))
 
 /**
- * Send the generated CSV to data-fair, then (conditionally) apply the curated schema (titles,
- * descriptions, concepts, separators, enums) in a second step.
+ * Send the generated CSV to data-fair with the curated schema inline, then re-apply that schema as
+ * a PATCH once the dataset is finalised.
  *
  * Descriptive metadata (title, description, summary, creator, license, origin, frequency) and the
  * escaping algorithm are sent **only on creation**: they initialise the dataset and must not
  * overwrite manual edits on subsequent updates. The source modification date (`modified`) is the
  * only metadata refreshed on every run, so the dataset always reflects the source date.
  *
- * The schema is NOT sent inline with the file: when a file is imported, data-fair rebuilds the
- * schema from the CSV headers, and a schema provided alongside the file is discarded (only the raw
- * column names survive). Pushing it as a separate PATCH once the dataset is finalised works,
- * because data-fair then merges the curated metadata onto the existing columns by key
- * (see `ANALYSIS` / `buildDataFairSchema`). On update the PATCH only happens when the
- * `updateSchema` option (case « Mettre à jour le schéma ») is checked; on create it is always done.
+ * The curated schema is sent **inline with the file** (and re-applied as a PATCH afterwards). Under
+ * the legacy escaping algorithm the column `key` equals the CSV header verbatim, so data-fair's
+ * file analysis matches our fields by key and keeps their metadata (title, description, separator,
+ * x-refersTo) through the single indexing pass — see `ANALYSIS` / `buildDataFairSchema`. The only
+ * property the analysis drops is `enum`; that is why the schema is re-applied as a PATCH once the
+ * dataset is finalised. Because everything else was already applied inline, the PATCH differs only
+ * by `enum` (an « innocuous » property in data-fair) and does NOT retrigger indexing. Sending the
+ * schema *only* as a post-finalisation PATCH (as before) would introduce `separator`/`x-refersTo`
+ * after the fact — both « breaking » properties — forcing a full second re-index that can take tens
+ * of minutes and time the run out.
+ *
+ * On update, the schema (inline and PATCH) is only applied when the `updateSchema` option
+ * (case « Mettre à jour le schéma ») is checked, to preserve manual edits otherwise. On create it
+ * is always applied.
  *
  * The dataset stays a file dataset; its id and type are preserved on update. `topics` (thématiques)
  * et `relatedDatasets` ne sont pas gérés ici : ils référencent des identifiants propres à l'instance
@@ -54,6 +69,8 @@ export const upload = async (context: RncpRsProcessingContext, csvPath: string, 
   const repertoire = getRepertoire(processingConfig.processFile)
   const schema = buildDataFairSchema(repertoire.schema)
   const isUpdate = processingConfig.datasetMode === 'update'
+  // Apply our curated schema on create, and on update only when the user opted in (« Mettre à jour le schéma »).
+  const applySchema = !isUpdate || !!processingConfig.updateSchema
 
   await log.step(isUpdate ? 'Mise à jour du jeu de données' : 'Création du jeu de données')
 
@@ -72,6 +89,9 @@ export const upload = async (context: RncpRsProcessingContext, csvPath: string, 
     // Pin the legacy escaping algorithm so the file analysis keeps CSV headers as keys verbatim.
     formData.append('analysis', JSON.stringify(ANALYSIS))
   }
+  // Send the curated schema inline (before the file part, so the multipart field is parsed): its
+  // metadata folds into the single indexing pass instead of forcing a second re-index (see above).
+  if (applySchema) formData.append('schema', JSON.stringify(schema))
   formData.append('file', fs.createReadStream(csvPath), { filename: path.parse(csvPath).base })
 
   const getLength = util.promisify(formData.getLength.bind(formData))
@@ -97,18 +117,13 @@ export const upload = async (context: RncpRsProcessingContext, csvPath: string, 
     await patchConfig({ datasetMode: 'update', dataset: { id: dataset.id, title: dataset.title } })
   }
 
-  // Wait for the file import to finalise before doing anything else (and so the run ends clean).
-  if (dataset.status !== 'finalized') await ws.waitForJournal(dataset.id, 'finalize-end')
-
-  // The file import discards an inline schema, so apply the curated schema as a separate PATCH:
-  // data-fair then merges titles/descriptions/concepts onto the analysed columns by key. On update
-  // this only runs when the « Mettre à jour le schéma » option is checked, to preserve manual edits.
-  if (!isUpdate || processingConfig.updateSchema) {
+  // Re-apply the schema as a PATCH to restore `enum`, the only property the file analysis drops.
+  // Everything else was already applied inline, so this PATCH is metadata-only and does not re-index.
+  if (applySchema) {
+    // Wait for the file import (with the inline schema) to finalise before patching or ending the run.
+    if (dataset.status !== 'finalized') await ws.waitForJournal(dataset.id, 'finalize-end', FINALIZE_TIMEOUT)
     await log.step('Application du schéma')
     await axios.patch(`api/v1/datasets/${dataset.id}`, { schema })
-    await ws.waitForJournal(dataset.id, 'finalize-end')
     await log.info(`Schéma appliqué (${schema.length} colonnes)`)
-  } else {
-    await log.info('Schéma inchangé (case « Mettre à jour le schéma » décochée)')
   }
 }
